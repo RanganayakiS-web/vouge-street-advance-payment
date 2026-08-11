@@ -58,7 +58,7 @@ export async function createShopifyOrder({ razorpay_order_id, razorpay_payment_i
   const cartTotalRs = Math.round(totalPaise / 100);
   const grossRs     = Math.round(subPaise / 100);
   const discountRs  = Math.max(0, grossRs - cartTotalRs);
-  const balanceCOD  = cartTotalRs - 99;
+    const balanceCOD = cartTotalRs + (cartTotalRs < 1000 ? 100 : 0) - 99;
 
   const lineItems = cart.items.map((it) => {
     const li = { variant_id: it.variant_id, quantity: it.quantity };
@@ -86,6 +86,7 @@ export async function createShopifyOrder({ razorpay_order_id, razorpay_payment_i
     order: {
       line_items:     lineItems,
       discount_codes: discountCodes,
+      shipping_lines: cartTotalRs < 1000 ? [{ title: "Standard Delivery", price: "100.00" }] : [],
       billing_address:  address,
       shipping_address: address,
       financial_status: 'partially_paid',
