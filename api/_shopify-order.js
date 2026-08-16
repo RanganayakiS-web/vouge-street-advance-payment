@@ -7,6 +7,10 @@
 //     (each order is tagged "rzp-<payment_id>", which we search before creating).
 //  2. Applies the cart's automatic discount (API-created orders do NOT inherit Shopify
 //     automatic discounts) as a fixed-amount order discount = gross subtotal − discounted total.
+//     IMPORTANT: gross is computed from line-item prices, NOT items_subtotal_price —
+//     Shopify allocates automatic discounts into items_subtotal_price, so using it
+//     makes the discount collapse to zero (bug seen on VS-1032: ₹1,498 vs ₹1,299).
+//  3. Adds ₹100 Standard Delivery for orders under ₹1,000 (free at/above ₹1,000).
 
 const SHOP  = process.env.SHOPIFY_STORE_DOMAIN;
 const TOKEN = process.env.SHOPIFY_ADMIN_TOKEN;
@@ -54,11 +58,27 @@ export async function createShopifyOrder({ razorpay_order_id, razorpay_payment_i
 
   // 2. Money math (all storefront values are in paise).
   const totalPaise  = Number(cart.total_price) || 0;
-  const subPaise    = Number(cart.items_subtotal_price) || totalPaise;
   const cartTotalRs = Math.round(totalPaise / 100);
-  const grossRs     = Math.round(subPaise / 100);
-  const discountRs  = Math.max(0, grossRs - cartTotalRs);
-    const balanceCOD = cartTotalRs + (cartTotalRs < 1000 ? 100 : 0) - 99;
+
+  // Gross = sum of pre-discount line-item prices (cart.js item.price is pre-discount).
+  // Do NOT use items_subtotal_price here — Shopify folds automatic discounts into it,
+  // which zeroes the computed discount while line items still carry full price.
+  let grossPaise = 0;
+  let haveItemPrices = cart.items.length > 0;
+  for (const it of cart.items) {
+    if (it.price == null) { haveItemPrices = false; break; }
+    grossPaise += Number(it.price) * (Number(it.quantity) || 1);
+  }
+  if (!haveItemPrices) {
+    grossPaise = Math.max(Number(cart.items_subtotal_price) || 0, totalPaise);
+  }
+  const grossRs    = Math.round(grossPaise / 100);
+  const discountRs = Math.max(0, grossRs - cartTotalRs);
+
+  // Shipping: ₹100 under ₹1,000, free at/above.
+  const shipRs     = cartTotalRs < 1000 ? 100 : 0;
+  const orderTotal = cartTotalRs + shipRs;
+  const balanceCOD = orderTotal - 99;
 
   const lineItems = cart.items.map((it) => {
     const li = { variant_id: it.variant_id, quantity: it.quantity };
@@ -68,6 +88,10 @@ export async function createShopifyOrder({ razorpay_order_id, razorpay_payment_i
 
   const discountCodes = discountRs > 0
     ? [{ code: 'LAUNCH OFFER', amount: discountRs.toFixed(2), type: 'fixed_amount' }]
+    : [];
+
+  const shippingLines = shipRs > 0
+    ? [{ title: 'Standard Delivery', price: '100.00' }]
     : [];
 
   const address = {
@@ -86,7 +110,13 @@ export async function createShopifyOrder({ razorpay_order_id, razorpay_payment_i
     order: {
       line_items:     lineItems,
       discount_codes: discountCodes,
-      shipping_lines: cartTotalRs < 1000 ? [{ title: "Standard Delivery", price: "100.00" }] : [],
+      shipping_lines: shippingLines,
+      customer: {
+        first_name: customer.first_name,
+        last_name:  customer.last_name,
+        email:      customer.email || '',
+        phone:      customer.phone,
+      },
       billing_address:  address,
       shipping_address: address,
       financial_status: 'partially_paid',
@@ -100,23 +130,18 @@ export async function createShopifyOrder({ razorpay_order_id, razorpay_payment_i
         { name: 'payment_type',        value: 'cod_advance' },
         { name: 'advance_paid',        value: '₹99' },
         { name: 'balance_cod',         value: `₹${balanceCOD}` },
-        { name: 'order_total',         value: `₹${cartTotalRs}` },
+        { name: 'order_total',         value: `₹${orderTotal}` },
         { name: 'bundle_discount',     value: `₹${discountRs}` },
+        { name: 'shipping_charge',     value: `₹${shipRs}` },
         { name: 'razorpay_payment_id', value: razorpay_payment_id },
         { name: 'razorpay_order_id',   value: razorpay_order_id || '' },
         { name: 'prepaid_amount',      value: '99' },
         { name: 'cod_amount',          value: String(balanceCOD) },
       ],
-      send_receipt: !!customer.email,
-      send_fulfillment_receipt: !!customer.email,
+      send_receipt: true,
+      send_fulfillment_receipt: true,
     },
   };
-
-  // Associate the order with a customer by EMAIL only. We deliberately do NOT send a
-  // customer object with a phone_number: Shopify enforces phone uniqueness across customers,
-  // so a repeat / re-used phone throws "phone_number has already been taken" and blocks the
-  // whole order. The phone still travels on the shipping/billing address for couriers.
-  if (customer.email) payload.order.email = customer.email;
 
   const r = await shopifyREST('orders.json', 'POST', payload);
   if (!r.ok) {
@@ -124,13 +149,17 @@ export async function createShopifyOrder({ razorpay_order_id, razorpay_payment_i
     throw new Error('Shopify order creation failed: ' + t);
   }
   const { order } = await r.json();
-  return { created: true, duplicate: false, order: { id: order.id, name: order.name, total: cartTotalRs, balance_cod: balanceCOD } };
+  return { created: true, duplicate: false, order: { id: order.id, name: order.name, total: orderTotal, balance_cod: balanceCOD } };
 }
 
 // ── Razorpay-notes stash / parse (so the webhook can rebuild the order) ──────
 // Razorpay order notes allow up to 15 string keys, 256 chars each.
+// items format: "variant:qty:pricePaise" (price included so the webhook path can
+// compute the bundle discount too; older "variant:qty" pairs still parse).
 export function buildRazorpayNotes({ cart, customer }) {
-  const items = (cart.items || []).map((i) => `${i.variant_id}:${i.quantity}`).join(',');
+  const items = (cart.items || [])
+    .map((i) => `${i.variant_id}:${i.quantity}:${i.price != null ? i.price : ''}`)
+    .join(',');
   return {
     type:       'cod_advance',
     n_first:    (customer.first_name || '').slice(0, 120),
@@ -154,7 +183,9 @@ export function parseRazorpayNotes(notes) {
     .filter(Boolean)
     .map((pair) => {
       const parts = pair.split(':');
-      return { variant_id: Number(parts[0]), quantity: Number(parts[1]) || 1 };
+      const item = { variant_id: Number(parts[0]), quantity: Number(parts[1]) || 1 };
+      if (parts[2] !== undefined && parts[2] !== '') item.price = Number(parts[2]);
+      return item;
     });
   return {
     cart: {
