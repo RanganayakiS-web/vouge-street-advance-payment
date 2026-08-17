@@ -10,7 +10,7 @@
 //     IMPORTANT: gross is computed from line-item prices, NOT items_subtotal_price —
 //     Shopify allocates automatic discounts into items_subtotal_price, so using it
 //     makes the discount collapse to zero (bug seen on VS-1032: ₹1,498 vs ₹1,299).
-//  3. Adds ₹100 Standard Delivery for orders under ₹1,000 (free at/above ₹1,000).
+//  3. Adds ₹100 Standard Delivery for orders under ₹999 (free at ₹999 and above).
 
 const SHOP  = process.env.SHOPIFY_STORE_DOMAIN;
 const TOKEN = process.env.SHOPIFY_ADMIN_TOKEN;
@@ -75,8 +75,8 @@ export async function createShopifyOrder({ razorpay_order_id, razorpay_payment_i
   const grossRs    = Math.round(grossPaise / 100);
   const discountRs = Math.max(0, grossRs - cartTotalRs);
 
-  // Shipping: ₹100 under ₹1,000, free at/above.
-  const shipRs     = cartTotalRs < 1000 ? 100 : 0;
+  // Shipping: ₹100 under ₹999, free at ₹999 and above.
+  const shipRs     = cartTotalRs < 999 ? 100 : 0;
   const orderTotal = cartTotalRs + shipRs;
   const balanceCOD = orderTotal - 99;
 
