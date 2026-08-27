@@ -1,4 +1,4 @@
-// Vouge Street — Shared Shopify order creation
+// Vogue Street — Shared Shopify order creation
 // Used by BOTH verify-and-create-order.js (browser path) and razorpay-webhook.js (server path).
 // Files in /api prefixed with "_" are NOT exposed as routes by Vercel — safe as a shared helper.
 //
@@ -10,11 +10,18 @@
 //     IMPORTANT: gross is computed from line-item prices, NOT items_subtotal_price —
 //     Shopify allocates automatic discounts into items_subtotal_price, so using it
 //     makes the discount collapse to zero (bug seen on VS-1032: ₹1,498 vs ₹1,299).
-//  3. Adds ₹100 Standard Delivery for orders under ₹999 (free at ₹999 and above).
+//  3. Shipping is FREE on every order, with no minimum. COD orders carry a flat ₹99
+//     COD handling fee, refundable if the customer cancels before dispatch.
+//     Because the fee equals the ₹99 collected online, the balance due on delivery
+//     is exactly the product total (1 tee → ₹848 total, ₹99 now, ₹749 on delivery).
 
 const SHOP  = process.env.SHOPIFY_STORE_DOMAIN;
 const TOKEN = process.env.SHOPIFY_ADMIN_TOKEN;
 const V     = '2024-01';
+
+// Flat COD handling fee in rupees. Shipping is free everywhere, so this is the
+// only additive charge. Keep in sync with the theme (vs-cart-shipfix.liquid COD_FEE).
+const COD_FEE_RS = 99;
 
 async function shopifyREST(path, method, body) {
   return fetch(`https://${SHOP}/admin/api/${V}/${path}`, {
@@ -75,10 +82,12 @@ export async function createShopifyOrder({ razorpay_order_id, razorpay_payment_i
   const grossRs    = Math.round(grossPaise / 100);
   const discountRs = Math.max(0, grossRs - cartTotalRs);
 
-  // Shipping: ₹100 under ₹999, free at ₹999 and above.
-  const shipRs     = cartTotalRs < 999 ? 100 : 0;
-  const orderTotal = cartTotalRs + shipRs;
-  const balanceCOD = orderTotal - 99;
+  // Shipping is free on every order. COD adds a flat ₹99 handling fee.
+  // Since the advance collected online is also ₹99, balanceCOD === cartTotalRs:
+  // the customer hands the courier exactly the product total.
+  const codFeeRs   = COD_FEE_RS;
+  const orderTotal = cartTotalRs + codFeeRs;
+  const balanceCOD = orderTotal - COD_FEE_RS;
 
   const lineItems = cart.items.map((it) => {
     const li = { variant_id: it.variant_id, quantity: it.quantity };
@@ -90,9 +99,12 @@ export async function createShopifyOrder({ razorpay_order_id, razorpay_payment_i
     ? [{ code: 'LAUNCH OFFER', amount: discountRs.toFixed(2), type: 'fixed_amount' }]
     : [];
 
-  const shippingLines = shipRs > 0
-    ? [{ title: 'Standard Delivery', price: '100.00' }]
-    : [];
+  // The COD handling fee rides on the shipping line — it is the only additive
+  // charge Shopify's order API will surface cleanly on the order and on the
+  // courier manifest. Title is customer-facing, so it must not say "Delivery".
+  const shippingLines = [
+    { title: 'COD Handling Fee', price: codFeeRs.toFixed(2) },
+  ];
 
   const address = {
     first_name: customer.first_name,
@@ -121,21 +133,22 @@ export async function createShopifyOrder({ razorpay_order_id, razorpay_payment_i
       shipping_address: address,
       financial_status: 'partially_paid',
       transactions: [
-        { kind: 'capture', status: 'success', amount: '99.00', currency: 'INR', gateway: 'Razorpay', authorization: razorpay_payment_id },
+        { kind: 'capture', status: 'success', amount: codFeeRs.toFixed(2), currency: 'INR', gateway: 'Razorpay', authorization: razorpay_payment_id },
       ],
       // The rzp-<payment_id> tag is what makes creation idempotent.
-      tags: `COD, Advance Paid, rzp-${razorpay_payment_id}`,
-      note: `COD Order — ₹99 advance paid via Razorpay\nPayment ID: ${razorpay_payment_id}\nBalance to collect: ₹${balanceCOD}`,
+      tags: `COD, COD Fee Paid, rzp-${razorpay_payment_id}`,
+      note: `COD Order — ₹${codFeeRs} COD handling fee paid via Razorpay (refundable before dispatch)\nPayment ID: ${razorpay_payment_id}\nCollect on delivery: ₹${balanceCOD}\nShipping: FREE`,
       note_attributes: [
-        { name: 'payment_type',        value: 'cod_advance' },
-        { name: 'advance_paid',        value: '₹99' },
+        { name: 'payment_type',        value: 'cod_fee' },
+        { name: 'cod_fee',             value: `₹${codFeeRs}` },
+        { name: 'cod_fee_refundable',  value: 'Yes — before dispatch' },
         { name: 'balance_cod',         value: `₹${balanceCOD}` },
         { name: 'order_total',         value: `₹${orderTotal}` },
         { name: 'bundle_discount',     value: `₹${discountRs}` },
-        { name: 'shipping_charge',     value: `₹${shipRs}` },
+        { name: 'shipping_charge',     value: '₹0 (free shipping)' },
         { name: 'razorpay_payment_id', value: razorpay_payment_id },
         { name: 'razorpay_order_id',   value: razorpay_order_id || '' },
-        { name: 'prepaid_amount',      value: '99' },
+        { name: 'prepaid_amount',      value: String(codFeeRs) },
         { name: 'cod_amount',          value: String(balanceCOD) },
       ],
       send_receipt: true,
@@ -161,7 +174,7 @@ export function buildRazorpayNotes({ cart, customer }) {
     .map((i) => `${i.variant_id}:${i.quantity}:${i.price != null ? i.price : ''}`)
     .join(',');
   return {
-    type:       'cod_advance',
+    type:       'cod_fee',
     n_first:    (customer.first_name || '').slice(0, 120),
     n_last:     (customer.last_name  || '').slice(0, 120),
     phone:      (customer.phone      || '').slice(0, 20),
