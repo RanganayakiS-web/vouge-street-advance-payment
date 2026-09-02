@@ -10,18 +10,22 @@
 //     IMPORTANT: gross is computed from line-item prices, NOT items_subtotal_price —
 //     Shopify allocates automatic discounts into items_subtotal_price, so using it
 //     makes the discount collapse to zero (bug seen on VS-1032: ₹1,498 vs ₹1,299).
-//  3. Shipping is FREE on every order, with no minimum. COD orders carry a flat ₹99
-//     COD handling fee, refundable if the customer cancels before dispatch.
-//     Because the fee equals the ₹99 collected online, the balance due on delivery
-//     is exactly the product total (1 tee → ₹848 total, ₹99 now, ₹749 on delivery).
+//  3. Shipping is FREE on every order, with no minimum. COD orders collect a ₹99
+//     ADVANCE online, which is DEDUCTED from the order total rather than added to it.
+//     The customer pays the same price either way — only the timing differs.
+//     (1 tee → ₹799 total, ₹99 now, ₹700 on delivery.)
+//     The advance is refundable if the customer cancels before dispatch. It exists to
+//     verify a real payment method and filter out fake COD orders, not to earn revenue.
 
 const SHOP  = process.env.SHOPIFY_STORE_DOMAIN;
 const TOKEN = process.env.SHOPIFY_ADMIN_TOKEN;
 const V     = '2024-01';
 
-// Flat COD handling fee in rupees. Shipping is free everywhere, so this is the
-// only additive charge. Keep in sync with the theme (vs-cart-shipfix.liquid COD_FEE).
-const COD_FEE_RS = 99;
+// COD advance collected online, in rupees. It is NOT added to the order total —
+// it is taken off the balance the courier collects. Nothing is added to any order:
+// shipping is free and there is no handling fee.
+// Keep in sync with the theme (vs-cart-shipfix.liquid COD_ADVANCE).
+const COD_ADVANCE_RS = 99;
 
 async function shopifyREST(path, method, body) {
   return fetch(`https://${SHOP}/admin/api/${V}/${path}`, {
@@ -82,12 +86,15 @@ export async function createShopifyOrder({ razorpay_order_id, razorpay_payment_i
   const grossRs    = Math.round(grossPaise / 100);
   const discountRs = Math.max(0, grossRs - cartTotalRs);
 
-  // Shipping is free on every order. COD adds a flat ₹99 handling fee.
-  // Since the advance collected online is also ₹99, balanceCOD === cartTotalRs:
-  // the customer hands the courier exactly the product total.
-  const codFeeRs   = COD_FEE_RS;
-  const orderTotal = cartTotalRs + codFeeRs;
-  const balanceCOD = orderTotal - COD_FEE_RS;
+  // Shipping is free and nothing is added to the order. The ₹99 collected online is
+  // an ADVANCE against the order total, so the order is worth exactly the cart total
+  // and the courier collects the remainder.
+  //   1 tee: orderTotal 799, advance 99, balanceCOD 700.
+  // Guard against a cart smaller than the advance (nothing today costs under ₹99,
+  // but a future discount could) so we never create a negative balance.
+  const advanceRs  = Math.min(COD_ADVANCE_RS, cartTotalRs);
+  const orderTotal = cartTotalRs;
+  const balanceCOD = orderTotal - advanceRs;
 
   const lineItems = cart.items.map((it) => {
     const li = { variant_id: it.variant_id, quantity: it.quantity };
@@ -99,11 +106,12 @@ export async function createShopifyOrder({ razorpay_order_id, razorpay_payment_i
     ? [{ code: 'LAUNCH OFFER', amount: discountRs.toFixed(2), type: 'fixed_amount' }]
     : [];
 
-  // The COD handling fee rides on the shipping line — it is the only additive
-  // charge Shopify's order API will surface cleanly on the order and on the
-  // courier manifest. Title is customer-facing, so it must not say "Delivery".
+  // No shipping line at all. Shipping is free, and the ₹99 is an advance rather than
+  // a charge — adding it here would inflate the order total, which is exactly the
+  // behaviour we removed. The advance appears only as the captured transaction below,
+  // which is what makes Shopify mark the order partially paid.
   const shippingLines = [
-    { title: 'COD Handling Fee', price: codFeeRs.toFixed(2) },
+    { title: 'Free Shipping', price: '0.00' },
   ];
 
   const address = {
@@ -133,22 +141,23 @@ export async function createShopifyOrder({ razorpay_order_id, razorpay_payment_i
       shipping_address: address,
       financial_status: 'partially_paid',
       transactions: [
-        { kind: 'capture', status: 'success', amount: codFeeRs.toFixed(2), currency: 'INR', gateway: 'Razorpay', authorization: razorpay_payment_id },
+        { kind: 'capture', status: 'success', amount: advanceRs.toFixed(2), currency: 'INR', gateway: 'Razorpay', authorization: razorpay_payment_id },
       ],
       // The rzp-<payment_id> tag is what makes creation idempotent.
-      tags: `COD, COD Fee Paid, rzp-${razorpay_payment_id}`,
-      note: `COD Order — ₹${codFeeRs} COD handling fee paid via Razorpay (refundable before dispatch)\nPayment ID: ${razorpay_payment_id}\nCollect on delivery: ₹${balanceCOD}\nShipping: FREE`,
+      tags: `COD, Advance Paid, rzp-${razorpay_payment_id}`,
+      note: `COD Order — ₹${advanceRs} advance paid via Razorpay (refundable before dispatch)\nPayment ID: ${razorpay_payment_id}\nOrder total: ₹${orderTotal}\nCOLLECT ON DELIVERY: ₹${balanceCOD}\nShipping: FREE · No handling fee`,
       note_attributes: [
-        { name: 'payment_type',        value: 'cod_fee' },
-        { name: 'cod_fee',             value: `₹${codFeeRs}` },
-        { name: 'cod_fee_refundable',  value: 'Yes — before dispatch' },
+        { name: 'payment_type',        value: 'cod_advance' },
+        { name: 'advance_paid',        value: `₹${advanceRs}` },
+        { name: 'advance_refundable',  value: 'Yes — before dispatch' },
         { name: 'balance_cod',         value: `₹${balanceCOD}` },
         { name: 'order_total',         value: `₹${orderTotal}` },
         { name: 'bundle_discount',     value: `₹${discountRs}` },
         { name: 'shipping_charge',     value: '₹0 (free shipping)' },
+        { name: 'handling_fee',        value: '₹0 (no handling fee)' },
         { name: 'razorpay_payment_id', value: razorpay_payment_id },
         { name: 'razorpay_order_id',   value: razorpay_order_id || '' },
-        { name: 'prepaid_amount',      value: String(codFeeRs) },
+        { name: 'prepaid_amount',      value: String(advanceRs) },
         { name: 'cod_amount',          value: String(balanceCOD) },
       ],
       send_receipt: true,
@@ -174,6 +183,11 @@ export function buildRazorpayNotes({ cart, customer }) {
     .map((i) => `${i.variant_id}:${i.quantity}:${i.price != null ? i.price : ''}`)
     .join(',');
   return {
+    // DELIBERATELY still 'cod_fee'. This is an internal Razorpay notes key that the
+    // webhook path (razorpay-webhook.js) may match on to decide whether to create an
+    // order. Renaming it to 'cod_advance' here without changing the webhook in the
+    // same commit would silently stop orders being created whenever the customer's
+    // browser closes before returning from Razorpay. Customers never see this value.
     type:       'cod_fee',
     n_first:    (customer.first_name || '').slice(0, 120),
     n_last:     (customer.last_name  || '').slice(0, 120),
