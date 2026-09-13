@@ -12,17 +12,64 @@
 // Razorpay Dashboard → Webhooks:  URL .../api/razorpay-webhook
 //   Events: payment.captured (required), payment.failed. order.paid may be left on — it's ignored.
 //   Secret must equal process.env.RAZORPAY_WEBHOOK_SECRET.
+//
+// ─────────────────────────────────────────────────────────────────────────────
+// SIGNATURE VERIFICATION (fixed 2026-09-13)
+//
+// This endpoint is a PUBLIC URL that creates real Shopify orders. Until now it logged
+// "signature not verified (proceeding)" on every single order and created them anyway, which
+// meant anyone who knew the URL could POST a forged payment.captured and get a real order.
+//
+// The cause was NOT a wrong secret. `@vercel/node` parses the JSON body before the handler
+// runs, so `raw` was always empty and the code fell back to hashing `JSON.stringify(body)`.
+// Razorpay escapes non-ASCII on the wire as \uXXXX; JSON.parse decodes it and JSON.stringify
+// re-emits it literally, so the bytes differ and the HMAC can never match. Our Razorpay notes
+// always contain a ₹ sign, which is why it failed on 100% of orders rather than occasionally.
+//
+// The fix is to disable the body parser and hash the raw bytes. NOTE: an earlier commit
+// ("Fix webhook body parsing on Vercel (@vercel/node parses req.body; drop bodyParser:false)")
+// removed exactly this because it broke order creation. So this version is deliberately
+// belt-and-braces:
+//
+//   * it reads the raw stream, and falls back to req.body if the stream is empty
+//   * it VERIFIES and logs the result loudly, but by default still PROCEEDS on a mismatch
+//   * it only REJECTS when RAZORPAY_WEBHOOK_STRICT is set to "1"
+//
+// Rollout: deploy this, place one COD order, confirm the log reads
+// "razorpay-webhook: signature VERIFIED". Only then set RAZORPAY_WEBHOOK_STRICT=1 in Vercel
+// and redeploy. Do not set it before you have seen that line — if the raw-body read is wrong
+// on this runtime, strict mode would reject every real order and silently stop the store.
+// ─────────────────────────────────────────────────────────────────────────────
 
 import crypto from 'crypto';
 import { createShopifyOrder, parseRazorpayNotes } from './_shopify-order.js';
 
+// Required so the raw bytes reach us unparsed. Without this, req.body is already an object
+// and the signature can never be reproduced.
+export const config = { api: { bodyParser: false } };
+
+// Collect Buffers rather than concatenating strings — string concat re-decodes each chunk and
+// can corrupt a multi-byte UTF-8 character that straddles a chunk boundary, which would break
+// the hash for any order containing non-ASCII (₹, accented names, etc.).
 function readRaw(req) {
   return new Promise((resolve) => {
-    let d = '';
-    req.on('data', (c) => { d += c; });
-    req.on('end', () => resolve(d));
+    const chunks = [];
+    req.on('data', (c) => { chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)); });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
     req.on('error', () => resolve(''));
   });
+}
+
+// Constant-time compare. Lengths must match first — timingSafeEqual throws on a length mismatch.
+function safeEqual(a, b) {
+  try {
+    const ba = Buffer.from(String(a), 'utf8');
+    const bb = Buffer.from(String(b), 'utf8');
+    if (ba.length !== bb.length) return false;
+    return crypto.timingSafeEqual(ba, bb);
+  } catch (e) {
+    return false;
+  }
 }
 
 async function fetchRazorpayOrderNotes(orderId) {
@@ -41,21 +88,52 @@ async function fetchRazorpayOrderNotes(orderId) {
 export default async function handler(req, res) {
   if (req.method !== 'POST') return res.status(405).end();
 
-  // @vercel/node already parses JSON bodies into req.body. Fall back to raw only if needed.
-  let body = req.body;
-  let raw = '';
-  if (!body || typeof body !== 'object' || Array.isArray(body) || !Object.keys(body).length) {
-    raw = await readRaw(req);
-    try { body = JSON.parse(raw || '{}'); } catch { body = {}; }
+  // bodyParser is off, so read the raw bytes ourselves. Keep a fallback to req.body in case a
+  // future runtime change parses it anyway — order creation must not depend on this.
+  const raw = await readRaw(req);
+  let body = {};
+  if (raw) {
+    try { body = JSON.parse(raw); } catch { body = {}; }
+  }
+  if (!body || !Object.keys(body).length) {
+    if (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) body = req.body;
   }
 
-  // Best-effort signature check (never rejects a real order — see header of _shopify-order.js).
-  const secret = process.env.RAZORPAY_WEBHOOK_SECRET;
+  // Verify the signature over the RAW bytes — the only thing that can reproduce what Razorpay
+  // signed. `strict` decides whether a failure rejects or merely shouts.
+  const secret    = process.env.RAZORPAY_WEBHOOK_SECRET;
   const signature = req.headers['x-razorpay-signature'];
-  if (secret && signature) {
-    const candidate = raw || JSON.stringify(body);
-    const expected = crypto.createHmac('sha256', secret).update(candidate).digest('hex');
-    if (expected !== signature) console.warn('razorpay-webhook: signature not verified (proceeding)');
+  const strict    = process.env.RAZORPAY_WEBHOOK_STRICT === '1';
+  let verified = false;
+
+  if (!secret) {
+    console.error('razorpay-webhook: RAZORPAY_WEBHOOK_SECRET is not set — cannot verify');
+  } else if (!signature) {
+    console.error('razorpay-webhook: no x-razorpay-signature header on request');
+  } else if (!raw) {
+    console.error('razorpay-webhook: raw body unavailable — cannot verify (check bodyParser config)');
+  } else {
+    const expected = crypto.createHmac('sha256', secret).update(raw, 'utf8').digest('hex');
+    verified = safeEqual(expected, signature);
+    if (verified) {
+      console.log('razorpay-webhook: signature VERIFIED');
+    } else {
+      console.error('razorpay-webhook: SIGNATURE MISMATCH', {
+        raw_length: raw.length,
+        got_prefix: String(signature).slice(0, 12),
+        exp_prefix: expected.slice(0, 12),
+      });
+    }
+  }
+
+  if (!verified && strict) {
+    // Fail closed. Only reachable once RAZORPAY_WEBHOOK_STRICT=1 has been set deliberately,
+    // after the log above has been seen to say VERIFIED on a real order.
+    console.error('razorpay-webhook: REJECTED (strict mode, unverified request)');
+    return res.status(401).json({ error: 'invalid signature' });
+  }
+  if (!verified) {
+    console.warn('razorpay-webhook: proceeding UNVERIFIED — set RAZORPAY_WEBHOOK_STRICT=1 once verification is confirmed');
   }
 
   const event    = body && body.event;
@@ -66,6 +144,7 @@ export default async function handler(req, res) {
     event,
     payment_id: payment && payment.id,
     order_id: (payment && payment.order_id) || (orderEnt && orderEnt.id),
+    verified,
   });
 
   try {
