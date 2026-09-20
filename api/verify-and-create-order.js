@@ -13,12 +13,17 @@
 //
 // CONVERSION TRACKING (added 2026-09-13)
 // COD orders are created through Shopify's Admin API and never touch Shopify checkout, so the
-// Meta pixel and GA4 never see them. Measured over 14 days: 12 of 16 orders and Rs 15,886 of
-// Rs 20,883 revenue were invisible to Meta while ads were running against that blind spot.
-// This endpoint is the right place to report them: it is the only server-side step that receives
-// the browser's Meta/GA cookies, the customer's IP and their user agent, all of which Meta needs
-// to match the sale to an ad click. The webhook cannot — it is a server-to-server call from
-// Razorpay with no browser context.
+// Meta pixel and GA4 never see them. This endpoint is the right place to report them: it is the
+// only server-side step that receives the browser's Meta/GA cookies, the customer's IP and their
+// user agent, all of which Meta needs to match the sale to an ad click.
+//
+// FIRST-PARTY ATTRIBUTION (added 2026-09-18)
+// Meta's Ads Manager only ever shows conversions it can credit to an ad inside its attribution
+// window — measured 13 of 31 purchases. Shopify cannot help either: COD orders are created via
+// the Admin API so `customerJourneySummary` is null on every one of them. So we record our own.
+// The theme captures the landing touch site-wide (layout/theme.liquid) and sends it here inside
+// `meta`; below we write it onto the order as note_attributes, giving a first-party attribution
+// table that covers EVERY order regardless of Meta's window or match rate.
 //
 // Rules if you edit this:
 //   1. Tracking must NEVER break the confirmation response. Everything below is try/catch'd and
@@ -31,6 +36,9 @@
 //      event_id but GA4 has no equivalent and would double-count revenue.
 //   4. Value is the FULL order total in rupees, not the Rs 99 advance, so ROAS is comparable
 //      with prepaid orders. Note this is gross demand: there is no RTO adjustment yet.
+//   5. The attribution stamp MERGES note_attributes. Shopify's order update REPLACES the whole
+//      array, so the existing entries written at creation must be read and re-sent or they are
+//      silently destroyed.
 
 import crypto from 'crypto';
 
@@ -52,7 +60,9 @@ const TRACK_TIMEOUT_MS = 3000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // Consistent read: list recent orders and match on the razorpay_payment_id note attribute.
-async function findOrderName(paymentId) {
+// Returns the whole row (id + name + note_attributes) because the attribution stamp needs the
+// id to address the order and the existing attributes to merge into.
+async function findOrder(paymentId) {
   const since = new Date(Date.now() - 15 * 60 * 1000).toISOString();
   const url =
     `https://${SHOP}/admin/api/${V}/orders.json` +
@@ -66,7 +76,98 @@ async function findOrderName(paymentId) {
       (a) => a.name === 'razorpay_payment_id' && a.value === paymentId
     )
   );
-  return match ? match.name : null;
+  return match || null;
+}
+
+// ── first-party attribution ────────────────────────────────────────────────
+
+// Build the note_attributes rows from the two touch records the theme sends.
+// Empty values are dropped so the order page stays readable.
+function buildAttributionAttributes(meta) {
+  const first = (meta && meta.attr_first) || null;
+  const last  = (meta && meta.attr_last)  || null;
+  const touch = last || first;               // last non-direct wins, first is the fallback
+  if (!touch) {
+    return [{ name: 'attribution_source', value: 'direct / untagged' }];
+  }
+
+  const str = (v) => (v == null ? '' : String(v).slice(0, 240));
+  const rows = [
+    ['utm_source',   touch.src],
+    ['utm_medium',   touch.med],
+    ['utm_campaign', touch.cmp],
+    ['utm_content',  touch.cnt],
+    ['utm_term',     touch.trm],
+    ['utm_id',       touch.uid],
+    ['campaign_id',  touch.cid],
+    ['ad_id',        touch.aid],
+    ['landing_page', touch.lp],
+    ['referrer',     touch.ref],
+    ['click_id_type', touch.clk === 'fb' ? 'fbclid' : (touch.clk === 'g' ? 'gclid' : '')],
+  ]
+    .filter(([, v]) => str(v))
+    .map(([name, v]) => ({ name, value: str(v) }));
+
+  rows.push({
+    name: 'attribution_model',
+    value: last ? 'last non-direct (first-party)' : 'first touch (first-party)',
+  });
+
+  // Only record the first touch separately when it actually differs from the last one —
+  // otherwise it is noise on every single-session order.
+  if (first && last && (first.cmp !== last.cmp || first.src !== last.src)) {
+    if (str(first.src)) rows.push({ name: 'first_touch_source',   value: str(first.src) });
+    if (str(first.cmp)) rows.push({ name: 'first_touch_campaign', value: str(first.cmp) });
+  }
+  const seedTs = (first && first.ts) || (last && last.ts);
+  if (seedTs) {
+    try {
+      rows.push({ name: 'first_touch_at', value: new Date(Number(seedTs)).toISOString() });
+    } catch (e) { /* bad timestamp — skip it rather than fail the stamp */ }
+  }
+
+  return rows;
+}
+
+// Write the attribution onto the order. MERGE, never replace: Shopify's order update swaps the
+// whole note_attributes array, so the rows written at creation (payment_type, balance_cod,
+// razorpay_payment_id …) must be carried through or they vanish.
+// Never throws — a failed stamp must leave the customer's confirmation untouched.
+async function stampAttribution(orderRow, meta) {
+  try {
+    if (!orderRow || !orderRow.id) {
+      console.warn('[attr] no order row — attribution NOT stamped');
+      return false;
+    }
+    const additions = buildAttributionAttributes(meta);
+    if (!additions.length) return false;
+
+    const existing = Array.isArray(orderRow.note_attributes) ? orderRow.note_attributes : [];
+    const taken = new Set(additions.map((a) => a.name));
+    // Existing rows first so the order page reads creation-data then attribution;
+    // drop any existing row we are about to rewrite, so re-runs stay idempotent.
+    const merged = existing.filter((a) => a && !taken.has(a.name)).concat(additions);
+
+    const r = await fetch(`https://${SHOP}/admin/api/${V}/orders/${orderRow.id}.json`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'X-Shopify-Access-Token': TOKEN },
+      body: JSON.stringify({ order: { id: orderRow.id, note_attributes: merged } }),
+    });
+    if (!r.ok) {
+      const t = await r.text();
+      console.error(`[attr] stamp failed HTTP ${r.status}: ${t.slice(0, 300)}`);
+      return false;
+    }
+    console.log('[attr] stamped', {
+      order: orderRow.name,
+      campaign: (additions.find((a) => a.name === 'utm_campaign') || {}).value || '(none)',
+      source:   (additions.find((a) => a.name === 'utm_source')   || {}).value || '(none)',
+    });
+    return true;
+  } catch (err) {
+    console.error('[attr] stamp exception (order unaffected):', err && err.message);
+    return false;
+  }
 }
 
 // ── conversion tracking helpers ────────────────────────────────────────────
@@ -190,6 +291,15 @@ async function sendGa4Purchase({ paymentId, valueRs, meta, items, orderName }) {
   };
   if (sessionId) params.session_id = sessionId;
 
+  // Carry the campaign through to GA4 as well, so COD purchases stop landing under
+  // (direct)/(none) in the Traffic acquisition report.
+  const t = (meta && (meta.attr_last || meta.attr_first)) || null;
+  if (t) {
+    if (t.src) params.source   = String(t.src).slice(0, 100);
+    if (t.med) params.medium   = String(t.med).slice(0, 100);
+    if (t.cmp) params.campaign = String(t.cmp).slice(0, 100);
+  }
+
   const url = `https://www.google-analytics.com/mp/collect` +
               `?measurement_id=${encodeURIComponent(GA4_MEASUREMENT_ID)}` +
               `&api_secret=${encodeURIComponent(GA4_API_SECRET)}`;
@@ -252,24 +362,34 @@ export default async function handler(req, res) {
   const totalRs    = Math.round((cart && cart.total_price ? cart.total_price : 0) / 100);
   const balanceCOD = totalRs - 99;
 
-  // Best-effort: give the webhook a few seconds to create the order, then read its number.
+  // Best-effort: give the webhook a few seconds to create the order, then read its row.
   // Wrapped so a lookup failure NEVER breaks the confirmation response.
-  let order_name = null;
+  let orderRow = null;
   try {
-    for (let i = 0; i < 4 && !order_name; i++) {
-      order_name = await findOrderName(razorpay_payment_id);
-      if (!order_name && i < 3) await sleep(1300);
+    for (let i = 0; i < 4 && !orderRow; i++) {
+      orderRow = await findOrder(razorpay_payment_id);
+      if (!orderRow && i < 3) await sleep(1300);
     }
   } catch (e) {
     console.error('order lookup failed (non-fatal):', e && e.message);
-    order_name = null;
+    orderRow = null;
   }
+  const order_name = (orderRow && orderRow.name) || null;
 
   console.log('VS PAYMENT VERIFIED', {
     payment_id: razorpay_payment_id,
     total: totalRs,
     order_name: order_name || '(not visible yet)',
   });
+
+  // Write first-party attribution onto the order. Fully wrapped; a failure here is logged
+  // and ignored. If the order was not visible yet the stamp is skipped and says so, which is
+  // how the miss rate gets measured in the Vercel logs.
+  try {
+    await stampAttribution(orderRow, meta);
+  } catch (e) {
+    console.error('[attr] wrapper failed (non-fatal):', e && e.message);
+  }
 
   // Report the conversion to Meta and GA4. The signature is verified and the payment captured,
   // so this is a real sale even if the order row is not visible to the lookup yet.
