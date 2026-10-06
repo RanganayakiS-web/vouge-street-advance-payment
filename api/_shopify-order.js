@@ -55,9 +55,23 @@ export async function findOrderByPayment(paymentId) {
   return edges.length ? edges[0].node : null;
 }
 
+// Optional extra note_attributes (first-party attribution passed in by the webhook path).
+// Anything malformed is dropped, so it can never block order creation.
+function safeExtraAttributes(rows) {
+  try {
+    if (!Array.isArray(rows)) return [];
+    return rows
+      .filter((r) => r && typeof r.name === 'string' && r.name && r.value != null && String(r.value) !== '')
+      .slice(0, 20)
+      .map((r) => ({ name: r.name.slice(0, 60), value: String(r.value).slice(0, 240) }));
+  } catch (e) {
+    return [];
+  }
+}
+
 // cart = { total_price(paise), items_subtotal_price(paise), items:[{variant_id, quantity, price?(paise)}] }
 // customer = { first_name, last_name, email, phone, address1, city, zip, province }
-export async function createShopifyOrder({ razorpay_order_id, razorpay_payment_id, cart, customer }) {
+export async function createShopifyOrder({ razorpay_order_id, razorpay_payment_id, cart, customer, extraAttributes }) {
   if (!cart || !cart.items || !cart.items.length) throw new Error('createShopifyOrder: empty cart');
   if (!customer || !customer.phone || !customer.address1) throw new Error('createShopifyOrder: missing customer');
 
@@ -159,6 +173,7 @@ export async function createShopifyOrder({ razorpay_order_id, razorpay_payment_i
         { name: 'razorpay_order_id',   value: razorpay_order_id || '' },
         { name: 'prepaid_amount',      value: String(advanceRs) },
         { name: 'cod_amount',          value: String(balanceCOD) },
+        ...safeExtraAttributes(extraAttributes),
       ],
       send_receipt: true,
       send_fulfillment_receipt: true,

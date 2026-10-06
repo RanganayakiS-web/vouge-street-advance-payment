@@ -6,6 +6,7 @@
 // Shopify order server-side if the shopper's browser never finishes (e.g. mobile UPI).
 
 import { buildRazorpayNotes } from './_shopify-order.js';
+import { attributionNotes } from './_attribution.js';
 
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', 'https://voguestreet.in');
@@ -14,7 +15,7 @@ export default async function handler(req, res) {
   if (req.method === 'OPTIONS') return res.status(200).end();
   if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
 
-  const { cart_total, customer_phone, customer_name, cart, customer } = req.body || {};
+  const { cart_total, customer_phone, customer_name, cart, customer, attr } = req.body || {};
 
   if (!cart_total || !customer_phone) {
     return res.status(400).json({ error: 'Missing cart_total or customer_phone' });
@@ -25,6 +26,18 @@ export default async function handler(req, res) {
     let notes;
     if (cart && cart.items && customer) {
       notes = buildRazorpayNotes({ cart, customer });
+      // First-party attribution (where the shopper came from) for the webhook path, so it is
+      // saved even if the browser never returns from Razorpay. See _attribution.js.
+      // Never allowed to break the payment: capped at Razorpay's 15-note limit, values <= 240.
+      try {
+        const extra = attributionNotes(attr);
+        for (const k of Object.keys(extra)) {
+          if (Object.keys(notes).length >= 15) break;
+          notes[k] = extra[k];
+        }
+      } catch (e) {
+        console.error('[attr] notes skipped:', e && e.message);
+      }
     } else {
       notes = {
         type: 'cod_advance',

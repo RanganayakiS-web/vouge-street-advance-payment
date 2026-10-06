@@ -43,6 +43,7 @@
 
 import crypto from 'crypto';
 import { createShopifyOrder, parseRazorpayNotes } from './_shopify-order.js';
+import { attributesFromNotes } from './_attribution.js';
 
 // Required so the raw bytes reach us unparsed. Without this, req.body is already an object
 // and the signature can never be reproduced.
@@ -169,7 +170,12 @@ export default async function handler(req, res) {
         return res.status(200).json({ received: true, skipped: 'insufficient notes' });
       }
 
-      const result = await createShopifyOrder({ razorpay_order_id, razorpay_payment_id, cart, customer });
+      // Where the shopper came from travels in the Razorpay notes (see _attribution.js), so it is
+      // written at creation even when they never return from Razorpay. [] for older-theme orders.
+      let extraAttributes = [];
+      try { extraAttributes = attributesFromNotes(notes); } catch (e) { extraAttributes = []; }
+
+      const result = await createShopifyOrder({ razorpay_order_id, razorpay_payment_id, cart, customer, extraAttributes });
       console.log('VS ORDER (webhook path)', { order_name: result.order.name, duplicate: result.duplicate });
       return res.status(200).json({ received: true, order: result.order.name, duplicate: result.duplicate });
     }
